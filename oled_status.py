@@ -747,9 +747,14 @@ def service_state(name):
     return run(["systemctl", "is-active", name], timeout=2) or "unknown"
 
 
+# robot-link unit -> the board at the other end. Both daemons publish
+# /run/robot-link/status.json with a "connected" key, so one reader serves both.
+LINK_UNITS = {"robot-link-boned": "pi", "robot-linkd": "bone"}
+
+
 @cached(1)
 def robot_link_connected(path="/run/robot-link/status.json"):
-    """Pi-to-Bone session state published by robot-linkd, or None if absent."""
+    """Bone/Pi session state published by robot-link, or None if absent."""
     try:
         with open(path) as fh:
             return bool(json.load(fh).get("connected"))
@@ -763,6 +768,32 @@ def indicator_alive(args):
     if "robot-linkd" in services and service_state("robot-linkd") == "active":
         return robot_link_connected() is True
     return service_state(args.primary) == "active"
+
+
+def link_unit(args):
+    """This board's robot-link unit, or None.
+
+    Normally only one is installed. When both are -- a Bone unit file left on
+    the Pi, say -- the one that is running is this board's; the other is a
+    leftover and must not show up as a second, dead LINK.
+    """
+    services = installed_services(tuple(args.service)) or []
+    found = [u for u in LINK_UNITS if u in services]
+    running = [u for u in found if service_state(u) == "active"]
+    return (running or found or [None])[0]
+
+
+def link_text(unit):
+    """LINK row value: is the OTHER board actually there, not just our service.
+    up / no pi / no bone / waiting (no status yet) / off / FAIL."""
+    state = service_state(unit)
+    if state != "active":
+        return {"inactive": "off", "failed": "FAIL", "activating": "start",
+                "deactivating": "stop"}.get(state, state)
+    connected = robot_link_connected()
+    if connected is None:
+        return "waiting"
+    return "up" if connected else f"no {LINK_UNITS[unit]}"
 
 
 def service_label(name, width=4):
@@ -798,13 +829,20 @@ def pi_power():
 
 
 @cached(2)
-def battery(path=None):
-    """(volts, percent) from a JSON status file, either key optional.
+def battery_reading(path=None):
+    """((volts, percent), None) from the first fresh status file, either value
+    optional; or (None, why) with why one of:
 
-    A stale file counts as no file. A voltage that stopped updating an hour ago
-    is worse than no voltage: it is a number you will believe.
+        none      no battery file on this board at all
+        stale     a file exists but stopped updating (source not running)
+        error     a file exists but could not be read or parsed
+        waiting   a fresh file with no voltage in it yet
+
+    A stale file counts as no reading. A voltage that stopped updating an hour
+    ago is worse than no voltage: it is a number you will believe.
     """
     paths = [path] if path else list(BATT_PATHS)
+    why = "none"
     for candidate in paths:
         if not candidate or not os.path.exists(candidate):
             continue
@@ -813,41 +851,60 @@ def battery(path=None):
             if age > BATT_STALE_SEC:
                 ONCE.log("batt", logging.INFO, "%s is stale (%.0fs old)",
                          candidate, age)
+                why = "stale" if why in ("none", "waiting") else why
                 continue
             with open(candidate) as fh:
                 data = json.load(fh)
         except (OSError, ValueError) as e:
             ONCE.log("batt", logging.WARNING, "cannot read %s: %s", candidate, e)
+            why = "error"
             continue
         volts = pct = None
         for key in ("voltage", "voltage_v", "volts", "v"):
-            if key in data:
-                volts = float(data[key])
+            if data.get(key) is not None:      # robot-link writes null before
+                volts = float(data[key])       # the first sample arrives
                 break
         for key in ("percent", "pct", "soc", "capacity"):
-            if key in data:
+            if data.get(key) is not None:
                 pct = float(data[key])
                 break
         if volts is not None or pct is not None:
             ONCE.clear("batt")
-            return volts, pct
-    return None
+            return (volts, pct), None
+        if why == "none":
+            why = "waiting"
+    return None, why
 
 
-def battery_text(path):
-    batt = battery(path)
+def battery(path=None):
+    got = battery_reading(path)
+    return got[0] if got else None
+
+
+def battery_row(path):
+    """(label, text) for the battery row.
+
+    BATT is only ever the robot battery. With no battery source on the board at
+    all, a Pi 5 shows its own supply instead, labelled PWR -- a healthy 5V rail
+    under a BATT label reads as a healthy pack, which is exactly the wrong
+    thing to believe. When a battery source exists but has nothing usable, the
+    row says why rather than a bare ------.
+    """
+    batt, why = battery_reading(path) or (None, "error")
     if batt:
         volts, pct = batt
         parts = [f"{volts:.1f}V" if volts is not None else None,
                  f"{pct:.0f}%" if pct is not None else None]
-        return " ".join(p for p in parts if p)
-    power = pi_power()
-    if power:
-        rail, watts = power
-        parts = [f"{rail:.2f}V" if rail else None,
-                 f"{watts:.1f}W" if watts else None]
-        return " ".join(p for p in parts if p)
-    return "------"
+        return "BATT", " ".join(p for p in parts if p)
+    if why == "none":
+        power = pi_power()
+        if power:
+            rail, watts = power
+            parts = [f"{rail:.2f}V" if rail else None,
+                     f"{watts:.1f}W" if watts else None]
+            return "PWR", " ".join(p for p in parts if p)
+        return "BATT", "------"
+    return "BATT", why
 
 
 # ── pages ───────────────────────────────────────────────────────────
@@ -868,11 +925,20 @@ def page_bot(args, cpu_pct, budget):
     """
     unit = args.primary
     ip = ip_address() or "no link"
-    batt = battery_text(args.battery)
-    if budget >= 3:
+    batt = battery_row(args.battery)
+    link = link_unit(args)
+    if budget >= 3 and link:
+        # With robot-link installed, "is the other board there" is the second
+        # most important fact on either board, so it takes the service row.
+        # The primary's state is still on the heartbeat (blinking = up,
+        # crossed out = down) and on the SVC page.
+        rows = [("IP", ip), ("LINK", link_text(link)), batt]
+        if budget >= 4:
+            rows.insert(2, (service_label(unit), service_state(unit)))
+    elif budget >= 3:
         rows = [("IP", ip),
                 (service_label(unit), service_state(unit)),
-                ("BATT", batt)]
+                batt]
         if budget >= 4:
             # --no-header: there is no bar for the clock to live in, so it
             # comes back down as a row. This is the original four-line screen.
@@ -881,7 +947,7 @@ def page_bot(args, cpu_pct, budget):
         # Two rows (a 128x32 panel): the service state is the row that goes,
         # because the heartbeat already carries it -- blinking when the unit is
         # up, crossed out when it is not.
-        rows = [("IP", ip), ("BATT", batt)]
+        rows = [("IP", ip), batt]
     return Page("BOT", clock(), rows)
 
 
@@ -946,17 +1012,18 @@ def page_svc(args, cpu_pct, budget):
     page that is allowed to paginate: with six services there is no terser
     honest answer, and each screen it makes is a full one."""
     rows = []
+    link = link_unit(args)
     for name in installed_services(tuple(args.service)) or []:
+        if name in LINK_UNITS:
+            if name == link:            # one LINK row, never a leftover's
+                rows.append(("LINK", link_text(name)))
+            continue
         state = service_state(name)
-        if name == "robot-linkd" and state == "active":
-            connected = robot_link_connected()
-            state = "active" if connected else ("no bone" if connected is False
-                                                  else "waiting")
         rows.append((service_label(name),
                      {"active": "up", "inactive": "down", "failed": "FAIL",
                       "activating": "start", "deactivating": "stop"
                       }.get(state, state)))
-    rows.append(("BATT", battery_text(args.battery)))
+    rows.append(battery_row(args.battery))
     return Page("SVC", clock(), rows)
 
 
@@ -1373,7 +1440,10 @@ def probe_report(args):
     print(f"iface        {default_iface()}  ip {ip_address()}")
     print(f"services     {', '.join(installed_services(tuple(args.service))) or 'none found'}")
     print(f"primary      {args.primary} ({service_state(args.primary)})")
-    print(f"battery      {battery(args.battery) or 'no status file'}")
+    label, text = battery_row(args.battery)
+    print(f"battery      {label} {text}   {battery_reading(args.battery)}")
+    link = link_unit(args)
+    print(f"robot-link   {link + ': ' + link_text(link) if link else 'not installed'}")
     print(f"pmic         {pi_power() or 'not a Pi 5 / vcgencmd unavailable'}")
     print(f"status file  {args.status_file or '(disabled)'}")
     clash = other_units()
