@@ -28,17 +28,38 @@ display accepting a draw — and stops at the first link that is actually broken
 
 ## Pages
 
-    BOT   IP, the primary service's state, battery       (the pinned page)
+    BOT   IP, LINK (or the primary service's state), battery   (pinned)
     NET   hostname, primary IP, second active IP, SSID + RSSI or interface
     SYS   CPU and load, temperature and throttle flags, memory and disk
-    SVC   every watched unit's state, battery or board power
+    SVC   every watched unit's state, LINK, battery or board power
 
-Robot Link is detected automatically. A BeagleBone running
-`robot-link-boned.service` and a Pi running `robot-linkd.service` each show a
-`LINK` row on the SVC page. On the Pi, `LINK up` means the Bone session is
-actually connected, and the header circle blinks; while reconnecting it says
-`no bone` and the circle is crossed out. The Bone battery voltage received over
-Robot Link is shown in the normal `BATT` row.
+Robot Link is detected automatically on both boards: `robot-link-boned` on the
+BeagleBone, `robot-linkd` on the Pi. Each daemon publishes
+`/run/robot-link/status.json`, and the `LINK` row reports whether the *other*
+board is actually connected, not just whether the local service runs:
+
+    up        session to the other board is live
+    no pi     (Bone) service running, Pi not connected
+    no bone   (Pi) service running, Bone not reachable
+    waiting   service running, no status published yet
+    off/FAIL  the local robot-link service is stopped or failed
+
+With robot-link installed, `LINK` takes the BOT page's service row on a
+three-row panel; the primary service's state stays on the heartbeat (blinking =
+up, crossed out = down) and on the SVC page. On the Pi the heartbeat follows the
+Bone session itself.
+
+`BATT` is only ever the robot battery: `/run/batt_status.json` on the Bone, the
+voltage robot-link forwards on the Pi. When there is no number it says why:
+
+    stale     a battery file exists but stopped updating (is batt_monitor's
+              watcher running? on the Pi: is the link up?)
+    waiting   the file exists but no voltage has arrived yet
+    error     the file could not be read
+    ------    no battery source on this board at all
+
+A Pi 5 with no battery source at all shows its own supply instead, labelled
+`PWR` (5V rail and board watts), so it is never mistaken for the pack.
 
 The pinned page is dealt back in between the others, so whatever the cycle is
 doing you are never more than one dwell away from the bot's state. `--pin none`
@@ -90,6 +111,23 @@ which systemd reports as a restart loop with no hint of a permission problem.
 `usermod -aG` is not sufficient: systemd starts a service with exactly the
 groups the unit names.
 
+**Known issue on the Raspberry Pi (Ubuntu).** The generated unit does not suit
+the Pi yet, and has to be fixed by hand after every `--install`:
+
+- The Pi image has no `gpio` group, so `SupplementaryGroups=i2c gpio` fails with
+  exit **216/GROUP**. Use `SupplementaryGroups=i2c`.
+- The Pi runs the script from its checkout under `/home` (`~/oled-utils`), which
+  `ProtectHome=yes` hides: exit **200/CHDIR**. Use `ProtectHome=read-only`.
+
+```bash
+sudo systemctl edit --full oled-status     # make the two changes above
+sudo systemctl reset-failed oled-status
+sudo systemctl restart oled-status
+```
+
+The fix belongs in the installer (only name groups that exist; `read-only` when
+the script lives under `/home`); until then a reinstall brings both back.
+
 The service publishes its own status to `$RUNTIME_DIRECTORY/status.json`, which
 systemd creates on start and removes on stop. That file exists because a
 display loop that connected once and has dropped every frame since still looks
@@ -108,9 +146,15 @@ behind for a dashboard to believe.
 `balance_bot/oled-utils/` carries a byte-identical vendored copy of
 `oled_status.py`, installed there as `/usr/local/bin/bbb_oled.py` under the
 `bbb_oled` unit so the bot's existing unit, `/etc/default/bbb_oled` and
-dashboard paths keep working. This directory is upstream; sync with:
+dashboard paths keep working. This directory is upstream; after every change
+here, copy it across and check:
 
+    cp oled_status.py ~/balance_bot/oled-utils/oled_status.py
     cmp oled_status.py ~/balance_bot/oled-utils/oled_status.py
+
+balance_bot's deploy runs `make install-oled` when the vendored file changed.
+The Pi runs this checkout directly (rsynced from the Mac), so a restart of
+`oled-status` picks up a new version.
 
 `--i2c-port` and `--batt-path` are accepted as aliases of `--i2c-bus` and
 `--battery` for exactly that reason — an existing `/etc/default/bbb_oled`
@@ -118,6 +162,26 @@ written for the old script still parses.
 
 `attic/` holds the original BeagleBone-only script this grew out of. It is kept
 for reference and is not installed by anything.
+
+## Findings and gotchas
+
+- **The vendored copy drifts silently.** The Bone once ran a months-old copy with
+  no Robot Link support and a 30 s battery staleness limit while this file had
+  moved on. `cmp` before every Bone deploy.
+- **`------` used to mean four different things.** No battery file, a stale one,
+  an unreadable one, and a file with `"voltage": null` (robot-link before its
+  first sample) all looked the same, and the last one raised on `float(None)`.
+  The row now says `stale` / `error` / `waiting`, and `------` only when there is
+  no battery source at all.
+- **A Pi 5 supply reading under a BATT label looks like a healthy pack.** The PMIC
+  5 V fallback is now labelled `PWR` and used only when there is no battery
+  source on the board.
+- **Two robot-link units installed on one board gave two LINK rows** (`up` and
+  `down`). Only the running one is shown now; robot-link's deploy also removes
+  the leftover.
+- **The Bone did not publish link state at first,** so its OLED could only say the
+  service was running. robot-link-boned now writes `/run/robot-link/status.json`
+  like the Pi.
 
 ## License
 
